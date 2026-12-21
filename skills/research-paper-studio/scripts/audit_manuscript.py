@@ -9,6 +9,7 @@ import argparse
 import json
 import re
 import sys
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -21,6 +22,13 @@ CITE_SUP_RE = re.compile(r"[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:[,\-–][¹²³⁴�
 SUP_MAP = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹–−", "0123456789--")
 
 
+REFS_HEADING_RE = re.compile(r"^#{1,3}\s+(?:\d+\.\s*)?References?\b", re.IGNORECASE)
+REFS_SPLIT_RE = re.compile(r"^#{1,3}\s+(?:\d+\.\s*)?References?\b", re.IGNORECASE | re.MULTILINE)
+W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+M_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+VERT_BORDER_TAGS = ("insideV", "left", "right", "start", "end")
+
+
 def _extract_body_prose_lines(md_text: str) -> list[tuple[int, str]]:
     """Return (1-based line_no, text) for prose before References, skipping tables/equations/captions/images."""
     out: list[tuple[int, str]] = []
@@ -28,7 +36,7 @@ def _extract_body_prose_lines(md_text: str) -> list[tuple[int, str]]:
     in_math_block = False
     for idx, raw in enumerate(md_text.splitlines(), 1):
         s = raw.strip()
-        if re.match(r"^#{1,3}\s+References\b", s, re.IGNORECASE):
+        if REFS_HEADING_RE.match(s):
             in_refs = True
         if in_refs:
             break
@@ -47,9 +55,12 @@ def _extract_body_prose_lines(md_text: str) -> list[tuple[int, str]]:
             or s.startswith("**Figure ")
             or s.startswith("**Table ")
             or s.startswith("*Note:*")
+            or s.startswith("**Note:**")
             or s.startswith("*Note on ")
+            or s.startswith("**Note on ")
             or s.startswith("*Corresponding ")
             or s.startswith("*Keywords:*")
+            or s.startswith("**Keywords:**")
             or s.startswith("*where*")
             or s.startswith("*where* ")
         ):
@@ -68,7 +79,7 @@ def _strip_allowed_parens(text: str) -> str:
 
 def _expand_cite_numbers(md_text: str) -> set[int]:
     nums: set[int] = set()
-    body = re.split(r"^#{1,3}\s+References\b", md_text, flags=re.IGNORECASE | re.MULTILINE)[0]
+    body = REFS_SPLIT_RE.split(md_text)[0]
     for tok in CITE_SUP_RE.findall(body):
         norm = tok.translate(SUP_MAP)
         for part in norm.split(","):
@@ -159,10 +170,10 @@ def audit_markdown(md_path: Path, max_parens_per_100w: float, max_paren_chars: i
         msgs.append(f"[PASS] equations={len(eq_tags)} ({eq_tags}), all followed by 'where'")
 
     # Check references count & coverage
-    refs_split = re.split(r"^#{1,3}\s+References\b", text, flags=re.IGNORECASE | re.MULTILINE)
+    refs_split = REFS_SPLIT_RE.split(text)
     ref_count = 0
     if len(refs_split) > 1:
-        ref_count = len(re.findall(r"^\s*\d+\.\s+", refs_split[1], flags=re.MULTILINE))
+        ref_count = len(re.findall(r"^\s*(?:\d+\.|\(\d+\))\s+", refs_split[1], flags=re.MULTILINE))
     cited_nums = _expand_cite_numbers(text)
     if ref_count > 0:
         missing_cites = [n for n in range(1, ref_count + 1) if n not in cited_nums]
@@ -217,31 +228,148 @@ def audit_docx(docx_path: Path) -> tuple[bool, list[str]]:
             if bad is not None:
                 return False, [f"[FAIL] DOCX corrupt entry: {bad}"]
             names = set(zf.namelist())
-            doc_xml = zf.read("word/document.xml").decode("utf-8")
+            doc_bytes = zf.read("word/document.xml")
             custom_xml = zf.read("docProps/custom.xml").decode("utf-8") if "docProps/custom.xml" in names else ""
     except Exception as exc:
         return False, [f"[FAIL] DOCX open error: {exc}"]
 
-    zpref = "ZOTERO_PREF_1" in custom_xml
-    zitems = doc_xml.count("ADDIN ZOTERO_ITEM")
-    zbibl = doc_xml.count("ADDIN ZOTERO_BIBL")
-    b = doc_xml.count('fldCharType="begin"')
-    s = doc_xml.count('fldCharType="separate"')
-    e = doc_xml.count('fldCharType="end"')
-    omath = doc_xml.count("<m:oMath>")
-    jargon = sorted(set(m.group(0) for m in JARGON_RE.finditer(re.sub(r"<[^>]+>", " ", doc_xml))))
+    try:
+        root = ET.fromstring(doc_bytes)
+    except ET.ParseError as exc:
+        return False, [f"[FAIL] DOCX word/document.xml parse error: {exc}"]
 
-    # Check JSON validity inside instrText blocks
-    instr_texts = "".join(re.findall(r"<w:instrText[^>]*>(.*?)</w:instrText>", doc_xml, flags=re.DOTALL))
-    # Rough check for balanced braces only if Zotero fields exist
+    zpref = "ZOTERO_PREF_1" in custom_xml
+    omath = sum(1 for _ in root.iter(f"{M_NS}oMath"))
+
+    # Walk XML in document order to count fldChar & reconstruct consecutive instrText per field
+    b = s = e = 0
+    field_stack: list[dict[str, object]] = []
+    completed_instrs: list[str] = []
+    for elem in root.iter():
+        if elem.tag == f"{W_NS}fldChar":
+            ftype = elem.get(f"{W_NS}fldCharType", "")
+            if ftype == "begin":
+                b += 1
+                field_stack.append({"state": "instr", "parts": []})
+            elif ftype == "separate":
+                s += 1
+                if field_stack:
+                    field_stack[-1]["state"] = "result"
+            elif ftype == "end":
+                e += 1
+                if field_stack:
+                    frame = field_stack.pop()
+                    parts = frame["parts"]
+                    assert isinstance(parts, list)
+                    completed_instrs.append("".join(parts))
+        elif elem.tag == f"{W_NS}instrText":
+            if field_stack and field_stack[-1]["state"] == "instr":
+                parts = field_stack[-1]["parts"]
+                assert isinstance(parts, list)
+                parts.append(elem.text or "")
+
+    # Validate reconstructed Zotero CSL JSON payloads
+    zitems = 0
+    zitems_valid = 0
+    zbibl = 0
+    zbibl_valid = 0
+    invalid_zjson: list[str] = []
+
+    for idx, raw_instr in enumerate(completed_instrs, 1):
+        instr = raw_instr.strip()
+        if "ADDIN ZOTERO_ITEM" in instr:
+            zitems += 1
+            m = re.match(r"^ADDIN\s+ZOTERO_ITEM\s+CSL_CITATION\s+(.*)$", instr, flags=re.DOTALL)
+            if not m:
+                invalid_zjson.append(f"field#{idx} ZOTERO_ITEM malformed header")
+            else:
+                try:
+                    json.loads(m.group(1).strip())
+                    zitems_valid += 1
+                except json.JSONDecodeError as exc:
+                    invalid_zjson.append(f"field#{idx} ZOTERO_ITEM invalid JSON: {exc.msg}")
+        elif "ADDIN ZOTERO_BIBL" in instr:
+            zbibl += 1
+            m = re.match(r"^ADDIN\s+ZOTERO_BIBL\s+(.*?)\s+CSL_BIBLIOGRAPHY$", instr, flags=re.DOTALL)
+            if not m:
+                invalid_zjson.append(f"field#{idx} ZOTERO_BIBL malformed header")
+            else:
+                try:
+                    json.loads(m.group(1).strip())
+                    zbibl_valid += 1
+                except json.JSONDecodeError as exc:
+                    invalid_zjson.append(f"field#{idx} ZOTERO_BIBL invalid JSON: {exc.msg}")
+
+    # Check multi-row data tables for forbidden vertical borders (tblBorders & tcBorders)
+    vert_border_hits: list[str] = []
+    for tbl_idx, tbl in enumerate(root.iter(f"{W_NS}tbl"), 1):
+        rows = tbl.findall(f"{W_NS}tr")
+        if len(rows) < 2:
+            continue
+        tbl_pr = tbl.find(f"{W_NS}tblPr")
+        if tbl_pr is not None:
+            tbl_borders = tbl_pr.find(f"{W_NS}tblBorders")
+            if tbl_borders is not None:
+                for btag in VERT_BORDER_TAGS:
+                    b_el = tbl_borders.find(f"{W_NS}{btag}")
+                    if b_el is not None:
+                        val = b_el.get(f"{W_NS}val")
+                        if val is None or val.lower() not in ("none", "nil"):
+                            vert_border_hits.append(f"tbl#{tbl_idx} tblBorders/{btag}={val!r}")
+        for r_idx, tr in enumerate(rows, 1):
+            for c_idx, tc in enumerate(tr.findall(f"{W_NS}tc"), 1):
+                tc_pr = tc.find(f"{W_NS}tcPr")
+                if tc_pr is None:
+                    continue
+                tc_borders = tc_pr.find(f"{W_NS}tcBorders")
+                if tc_borders is None:
+                    continue
+                for btag in VERT_BORDER_TAGS:
+                    b_el = tc_borders.find(f"{W_NS}{btag}")
+                    if b_el is not None:
+                        val = b_el.get(f"{W_NS}val")
+                        if val is None or val.lower() not in ("none", "nil"):
+                            vert_border_hits.append(f"tbl#{tbl_idx} r{r_idx}c{c_idx} tcBorders/{btag}={val!r}")
+
+    # Check visible text runs (<w:t>) for leaked literal ADDIN ZOTERO_ and internal jargon
+    visible_chunks: list[str] = []
+    leaked_addin: list[str] = []
+    for t_el in root.iter(f"{W_NS}t"):
+        txt = t_el.text or ""
+        visible_chunks.append(txt)
+        if "ADDIN ZOTERO_" in txt:
+            leaked_addin.append(txt[:80])
+    jargon = sorted(set(m.group(0) for m in JARGON_RE.finditer(" ".join(visible_chunks))))
+
     if zitems > 0 and not zpref:
         ok = False
         msgs.append("[FAIL] DOCX has ADDIN ZOTERO_ITEM but missing ZOTERO_PREF_1 in docProps/custom.xml")
-    if b != s or s != e:
+    if b != s or s != e or field_stack:
         ok = False
         msgs.append(f"[FAIL] DOCX unbalanced fldChar begin/separate/end = {b}/{s}/{e}")
     else:
-        msgs.append(f"[PASS] DOCX testzip=None | ZOTERO_PREF_1={zpref} | items={zitems} | bibl={zbibl} | fldChar={b}/{s}/{e} | oMath={omath}")
+        msgs.append(
+            f"[PASS] DOCX testzip=None | ZOTERO_PREF_1={zpref} | items={zitems} (valid={zitems_valid}) "
+            f"| bibl={zbibl} (valid={zbibl_valid}) | fldChar={b}/{s}/{e} | oMath={omath}"
+        )
+
+    if invalid_zjson:
+        ok = False
+        msgs.append(f"[FAIL] DOCX invalid Zotero JSON ({len(invalid_zjson)}): {invalid_zjson[:5]}")
+    elif zitems > 0 or zbibl > 0:
+        msgs.append(f"[PASS] DOCX Zotero JSON valid ({zitems_valid} items, {zbibl_valid} bibl)")
+
+    if vert_border_hits:
+        ok = False
+        msgs.append(f"[FAIL] DOCX vertical table borders found ({len(vert_border_hits)}): {vert_border_hits[:6]}")
+    else:
+        msgs.append("[PASS] DOCX multi-row table vertical borders=0")
+
+    if leaked_addin:
+        ok = False
+        msgs.append(f"[FAIL] DOCX leaked literal 'ADDIN ZOTERO_' in <w:t> ({len(leaked_addin)}): {leaked_addin[:3]}")
+    else:
+        msgs.append("[PASS] DOCX leaked 'ADDIN ZOTERO_' in <w:t>=0")
 
     if jargon:
         ok = False
