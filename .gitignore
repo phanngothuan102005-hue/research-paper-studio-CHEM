@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Audit & preview temp folders
+_audit_pages/
+_review_*_tmp/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.tmp
