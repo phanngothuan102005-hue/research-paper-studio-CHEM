@@ -1,0 +1,11 @@
+{
+  "scientific-manuscript-stop-gate": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python hooks/scientific_gate_hook.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

@@ -19,6 +19,7 @@
 param(
     [string]$TargetWorkspace = (Get-Location).Path,
     [switch]$Global,
+    [switch]$WithHooks,
     [switch]$WithKDense,
     [switch]$Force
 )
@@ -52,7 +53,24 @@ if ((Test-Path $wsRulesDst) -and (-not $Force)) {
     Write-Output "[OK] Installed rules -> $wsRulesDst"
 }
 
-# 3. Optional global install
+# 3. Optional Stop QA hook install
+if ($WithHooks) {
+    $hooksJsonSrc = Join-Path $repoRoot 'hooks.json'
+    $hooksDirSrc = Join-Path $repoRoot 'hooks'
+    $wsAgentsDir = Join-Path $wsPath '.agents'
+    if (Test-Path $hooksJsonSrc) {
+        Copy-Item -Force $hooksJsonSrc (Join-Path $wsAgentsDir 'hooks.json')
+        Write-Output "[OK] Installed Stop QA hook -> $(Join-Path $wsAgentsDir 'hooks.json')"
+    }
+    if (Test-Path $hooksDirSrc) {
+        $wsHooksDst = Join-Path $wsAgentsDir 'hooks'
+        if (Test-Path $wsHooksDst) { Remove-Item -Recurse -Force $wsHooksDst }
+        Copy-Item -Recurse -Force $hooksDirSrc $wsHooksDst
+        Write-Output "[OK] Installed hook script -> $wsHooksDst"
+    }
+}
+
+# 4. Optional global install
 if ($Global) {
     $globalSkillsDir = Join-Path $env:USERPROFILE '.gemini\config\skills'
     $globalSkillDst = Join-Path $globalSkillsDir 'research-paper-studio'

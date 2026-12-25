@@ -20,7 +20,7 @@ SUP_TRANS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻∗", "0123456789+�
 SUB_TRANS = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
 
 SUB_RUN_RE = re.compile(r"([₀₁₂₃₄₅₆₇₈₉]+)")
-URL_RE = re.compile(r"(https?://[^\s<>)\]]+)")
+URL_RE = re.compile(r"(https?://[^\s<>\]]+)")
 TBD_RE = re.compile(r"(\[TBD:[^\]]*\])")
 
 # ---------- General Recursive-Descent LaTeX -> HTML Math Renderer ----------
@@ -513,8 +513,16 @@ def _inline(text: str, *, linkify_urls: bool = True) -> str:
     urls: list[str] = []
     if linkify_urls:
         def hold_url(m: re.Match[str]) -> str:
-            u = m.group(1).rstrip(".,;")
-            trail = m.group(1)[len(u):]
+            raw_u = m.group(1)
+            u = raw_u
+            while True:
+                if u and u[-1] in ".,;:":
+                    u = u[:-1]
+                elif u.endswith(")") and u.count(")") > u.count("("):
+                    u = u[:-1]
+                else:
+                    break
+            trail = raw_u[len(u):]
             idx = len(urls)
             urls.append(u)
             return f"@@URL{idx}@@{trail}"
@@ -563,7 +571,6 @@ def _inline(text: str, *, linkify_urls: bool = True) -> str:
 # ---------- Markdown Frontmatter & Body Parser ----------
 
 def _parse_frontmatter_and_sections(md_text: str) -> tuple[dict[str, str], str]:
-    lines = md_text.splitlines()
     meta: dict[str, str] = {
         "title": "",
         "authors": "",
@@ -572,7 +579,25 @@ def _parse_frontmatter_and_sections(md_text: str) -> tuple[dict[str, str], str]:
         "abstract": "",
         "keywords": "",
         "note": "",
+        "org_line": "",
+        "university": "",
+        "faculty": "",
+        "report_type": "",
+        "advisor": "",
+        "students": "",
+        "location_date": "",
     }
+    if md_text.startswith("---"):
+        ym = re.match(r"^---\s*\n([\s\S]*?)\n---\s*\n", md_text)
+        if ym:
+            for ln in ym.group(1).splitlines():
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    kk = k.strip().lower()
+                    if kk in meta:
+                        meta[kk] = v.strip().strip('"').strip("'")
+            md_text = md_text[ym.end():]
+    lines = md_text.splitlines()
     i = 0
     while i < len(lines) and not lines[i].strip():
         i += 1
@@ -583,7 +608,7 @@ def _parse_frontmatter_and_sections(md_text: str) -> tuple[dict[str, str], str]:
     header_lines: list[str] = []
     while i < len(lines):
         s = lines[i].strip()
-        if s.lower().startswith("## abstract") or s == "---":
+        if s.startswith("## ") or s == "---":
             break
         if s:
             header_lines.append(s)
@@ -967,15 +992,15 @@ def _build_css(
   .frac-num {{
     border-bottom: 0.6pt solid #0F172A;
     padding: 0 3pt 1.5pt 3pt;
-    display: flex;
-    justify-content: center;
-    align-items: center;
+    display: block;
+    text-align: center;
+    white-space: nowrap;
   }}
   .frac-den {{
     padding: 1.5pt 3pt 0 3pt;
-    display: flex;
-    justify-content: center;
-    align-items: center;
+    display: block;
+    text-align: center;
+    white-space: nowrap;
   }}
   .sqrt {{
     display: inline-flex;
@@ -1004,7 +1029,17 @@ def _build_css(
     align-items: center;
   }}
   .delim {{ display: inline-flex; align-items: stretch; vertical-align: middle; margin: 0 0.6pt; }}
-  .delim-inner {{ display: inline-flex; align-items: center; padding: 0.8pt 1.2pt; }}
+  .delim-inner {{ display: inline-block; white-space: nowrap; padding: 0.8pt 1.2pt; }}
+  .math sub, .eq-math sub, .frac-num sub, .frac-den sub, .delim-inner sub {{
+    vertical-align: -0.22em;
+    line-height: 0;
+    font-size: 0.72em;
+  }}
+  .math sup, .eq-math sup, .frac-num sup, .frac-den sup, .delim-inner sup {{
+    vertical-align: 0.42em;
+    line-height: 0;
+    font-size: 0.72em;
+  }}
   .delim-svg {{ align-self: stretch; flex-shrink: 0; display: block; }}
   .delim-paren {{ width: 0.44em; min-width: 4.5pt; }}
   .delim-bracket {{ width: 0.34em; min-width: 3.5pt; }}
@@ -1073,6 +1108,130 @@ def _build_css(
     max-width: 3.25in;
   }}
   .toc-box img {{ display: block; width: 100%; height: auto; }}
+"""
+
+    if layout == "thesis-tdtu":
+        return f"""
+  @page {{
+    size: A4;
+    margin: 2.5cm 2.0cm 2.5cm 3.0cm;
+    @bottom-center {{
+      content: counter(page);
+      font-family: "Times New Roman", Times, serif;
+      font-size: 11pt;
+      color: #111111;
+    }}
+  }}
+  @page cover {{
+    size: A4;
+    margin: 1.8cm 1.6cm 1.8cm 2.2cm;
+    @bottom-center {{ content: none; }}
+  }}
+  @page front {{
+    size: A4;
+    margin: 2.5cm 2.0cm 2.5cm 3.0cm;
+    @bottom-center {{
+      content: counter(page, lower-roman);
+      font-family: "Times New Roman", Times, serif;
+      font-size: 11pt;
+      color: #111111;
+    }}
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    font-family: "Times New Roman", Times, serif;
+    font-size: 13pt;
+    line-height: 1.5;
+    color: #111111;
+    margin: 0;
+    padding: 0;
+  }}
+  .tdtu-cover {{
+    page: cover;
+    border: 3pt double #111111;
+    padding: 2.2cm 1.6cm;
+    min-height: 25.4cm;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    text-align: center;
+    break-after: page;
+  }}
+  .tdtu-cover .cov-org {{ font-size: 12pt; line-height: 1.4; }}
+  .tdtu-cover .cov-uni {{ font-size: 13pt; font-weight: 700; text-transform: uppercase; }}
+  .tdtu-cover .cov-fac {{ font-size: 13pt; font-weight: 700; text-transform: uppercase; }}
+  .tdtu-cover .cov-rule {{ width: 45%; margin: 10pt auto; border-top: 1pt dashed #111111; }}
+  .tdtu-cover .cov-type {{ font-size: 14pt; font-weight: 700; text-transform: uppercase; margin: 24pt 0 12pt 0; }}
+  .tdtu-cover .cov-title {{ font-size: 16pt; font-weight: 700; text-transform: uppercase; line-height: 1.4; margin: 12pt 0 28pt 0; }}
+  .tdtu-cover .cov-meta {{ text-align: left; width: 82%; margin: 0 auto; font-size: 13pt; line-height: 1.65; }}
+  .tdtu-cover .cov-date {{ font-size: 13pt; font-weight: 700; margin-top: 24pt; }}
+  .tdtu-toc, .toc-subpage {{ page: front; break-after: page; }}
+  .toc-heading {{
+    font-size: 14pt;
+    font-weight: 700;
+    text-align: center;
+    text-transform: uppercase;
+    margin: 0 0 14pt 0;
+  }}
+  .toc-list {{ list-style: none; padding: 0; margin: 0; }}
+  .toc-list li {{ margin: 3pt 0; font-size: 12.5pt; line-height: 1.38; }}
+  .toc-list li.toc-l1 {{ font-weight: 700; margin-top: 7pt; }}
+  .toc-list li.toc-l2 {{ padding-left: 0.7cm; }}
+  .toc-list li.toc-l3 {{ padding-left: 1.4cm; font-style: italic; }}
+  .toc-list a {{ color: #111111; text-decoration: none; }}
+  .tdtu-body {{ counter-reset: page 1; }}
+  h2 {{
+    font-size: 14pt;
+    font-weight: 700;
+    text-align: center;
+    text-transform: uppercase;
+    margin: 0 0 12pt 0;
+    break-before: page;
+    break-after: avoid;
+  }}
+  h2:first-child {{ break-before: auto; }}
+  h3 {{ font-size: 13pt; font-weight: 700; text-align: left; margin: 12pt 0 4pt 0; break-after: avoid; }}
+  h4 {{ font-size: 13pt; font-weight: 700; font-style: italic; text-align: left; margin: 10pt 0 3pt 0; break-after: avoid; }}
+  p {{ margin: 0 0 6pt 0; text-align: justify; orphans: 2; widows: 2; }}
+  p.indent {{ text-indent: 1.27cm; }}
+  p.noindent, p.eq-where {{ text-indent: 0; }}
+  .eq-row {{ display: flex; justify-content: space-between; align-items: center; margin: 8pt 0; break-inside: avoid; }}
+  .eq-expr {{ flex: 1; text-align: center; }}
+  .eq-num {{ width: 52pt; text-align: right; font-size: 12.5pt; }}
+  .frac {{ display: inline-flex; flex-direction: column; align-items: stretch; text-align: center; vertical-align: middle; margin: 0 2pt; font-size: 0.92em; line-height: 1.12; }}
+  .frac-num {{ border-bottom: 0.7pt solid #111111; padding: 0 3pt 1.5pt 3pt; display: block; text-align: center; white-space: nowrap; }}
+  .frac-den {{ padding: 1.5pt 3pt 0 3pt; display: block; text-align: center; white-space: nowrap; }}
+  .math sub, .eq-math sub, .frac-num sub, .frac-den sub, .delim-inner sub {{ vertical-align: -0.22em; line-height: 0; font-size: 0.72em; }}
+  .math sup, .eq-math sup, .frac-num sup, .frac-den sup, .delim-inner sup {{ vertical-align: 0.42em; line-height: 0; font-size: 0.72em; }}
+  .delim {{ display: inline-flex; align-items: stretch; vertical-align: middle; margin: 0 0.6pt; }}
+  .delim-inner {{ display: inline-block; white-space: nowrap; padding: 0.8pt 1.2pt; }}
+  .delim-svg {{ align-self: stretch; flex-shrink: 0; display: block; }}
+  .delim-paren {{ width: 0.44em; min-width: 4.5pt; }}
+  figure {{ margin: 10pt 0; text-align: center; break-inside: avoid; page-break-inside: avoid; }}
+  figure img {{ display: block; margin: 0 auto; max-width: 96%; max-height: 9.5cm; height: auto; object-fit: contain; }}
+  figcaption, p.fig-cap-inline {{ font-size: 12pt; font-style: italic; font-weight: 700; text-align: center; margin: 5pt 0 2pt 0; }}
+  .table-block {{ margin: 10pt 0; break-inside: avoid; page-break-inside: avoid; }}
+  p.table-cap, p.table-cap-top {{ font-size: 12pt; font-style: italic; font-weight: 700; text-align: center; margin: 6pt 0 4pt 0; break-after: avoid; }}
+  table.booktabs, table {{
+    width: 100%;
+    border-collapse: collapse;
+    font-family: "Times New Roman", Times, serif;
+    font-size: 11.5pt;
+    line-height: 1.28;
+    border: 0.65pt solid #111111;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }}
+  table.booktabs th, table.booktabs td, table th, table td {{
+    border: 0.55pt solid #111111;
+    padding: 4pt 5pt;
+    vertical-align: middle;
+  }}
+  table.booktabs thead tr {{ border-bottom: 0.85pt solid #111111; }}
+  table.booktabs th {{ font-weight: 700; text-align: center; background: #FFFFFF; }}
+  table.booktabs tbody tr:nth-child(even) td {{ background: #FFFFFF; }}
+  .refs-section {{ break-before: page; }}
+  .ref-item, p.ref-hang {{ font-size: 12.5pt; line-height: 1.45; padding-left: 1.0cm; text-indent: -1.0cm; margin: 0 0 6pt 0; break-inside: avoid; }}
 """
 
     if layout == "1col":
@@ -1209,6 +1368,28 @@ def _build_css(
     color: #475569;
     margin: 4pt 0 0 0;
   }}
+  .doc-toc {{
+    margin: 6pt 0 14pt 0;
+    padding: 8pt 12pt;
+    border: 0.6pt solid #CBD5E1;
+    background: #F8FAFC;
+    break-inside: avoid;
+  }}
+  .doc-toc .toc-heading {{
+    font-family: Arial, Helvetica, sans-serif;
+    font-size: 8.8pt;
+    font-weight: 700;
+    letter-spacing: 0.5pt;
+    text-transform: uppercase;
+    color: {accent};
+    margin: 0 0 5pt 0;
+  }}
+  .doc-toc .toc-list {{ list-style: none; padding: 0; margin: 0; }}
+  .doc-toc .toc-list li {{ font-size: 8.6pt; line-height: 1.38; margin: 1.5pt 0; }}
+  .doc-toc .toc-list li.toc-l1 {{ font-weight: 700; margin-top: 3pt; }}
+  .doc-toc .toc-list li.toc-l2 {{ padding-left: 12pt; }}
+  .doc-toc .toc-list li.toc-l3 {{ padding-left: 24pt; font-style: italic; }}
+  .doc-toc a {{ color: #1E293B; text-decoration: none; }}
   .body-flow {{ width: 100%; }}
   h2 {{
     font-family: Georgia, "Times New Roman", serif;
@@ -1703,6 +1884,66 @@ def _build_css(
 """
 
 
+def _extract_toc_entries_html(body_md: str) -> tuple[list[tuple[int, str, str]], list[str], list[str]]:
+    headings: list[tuple[int, str, str]] = []
+    figs: list[str] = []
+    tbls: list[str] = []
+    idx = 0
+    in_code = False
+    for raw in body_md.splitlines():
+        s = raw.strip()
+        if s.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        hm = re.match(r"^(#{2,4})\s+(.+)$", s)
+        if hm:
+            lvl = len(hm.group(1)) - 1
+            txt = re.sub(r"[*_`]", "", hm.group(2)).strip()
+            idx += 1
+            headings.append((lvl, f"sec-{idx}", txt))
+        elif re.match(r"^\*{1,2}(?:Figure|Scheme|Hình)\s+\d+", s, re.IGNORECASE):
+            figs.append(re.sub(r"[*_`]", "", s).strip()[:140])
+        elif re.match(r"^\*{1,2}(?:Table|Bảng)\s+\d+", s, re.IGNORECASE):
+            tbls.append(re.sub(r"[*_`]", "", s).strip()[:140])
+    return headings, figs, tbls
+
+
+def _build_toc_html(headings: list[tuple[int, str, str]], figs: list[str], tbls: list[str], toc_title: str, is_tdtu: bool) -> str:
+    if not headings:
+        return ""
+    items = [f"<li class='toc-l{lvl}'><a href='#{hid}'>{html.escape(htxt)}</a></li>" for lvl, hid, htxt in headings]
+    extra = ""
+    if is_tdtu:
+        if figs:
+            fi = "".join(f"<li>{html.escape(x)}</li>" for x in figs)
+            extra += f"<div class='toc-subpage'><div class='toc-heading'>DANH MỤC HÌNH ẢNH</div><ul class='toc-list'>{fi}</ul></div>"
+        if tbls:
+            ti = "".join(f"<li>{html.escape(x)}</li>" for x in tbls)
+            extra += f"<div class='toc-subpage'><div class='toc-heading'>DANH MỤC BẢNG</div><ul class='toc-list'>{ti}</ul></div>"
+    return (
+        f"<nav class='doc-toc{' tdtu-toc' if is_tdtu else ''}'>"
+        f"<div class='toc-heading'>{html.escape(toc_title)}</div>"
+        f"<ul class='toc-list'>{''.join(items)}</ul>"
+        f"</nav>{extra}"
+    )
+
+
+def _inject_heading_anchors(body_html: str) -> str:
+    counter = 0
+
+    def repl(m: re.Match[str]) -> str:
+        nonlocal counter
+        counter += 1
+        tag, attrs, inner = m.group(1), m.group(2), m.group(3)
+        if "id=" in attrs:
+            return m.group(0)
+        return f"<{tag}{attrs} id='sec-{counter}'>{inner}</{tag}>"
+
+    return re.sub(r"<(h[234])([^>]*)>([\s\S]*?)</\1>", repl, body_html)
+
+
 def build_html(
     md_text: str,
     md_dir: Path,
@@ -1715,9 +1956,19 @@ def build_html(
     footer_left: str | None,
     accent_color: str,
     toc_image: Path | None,
+    show_toc: bool = False,
+    toc_title: str | None = None,
 ) -> str:
     meta, body_md = _parse_frontmatter_and_sections(md_text)
     body_html = _body_md_to_html(body_md, md_dir, layout, toc_image)
+    is_tdtu = layout == "thesis-tdtu"
+    if show_toc or is_tdtu:
+        body_html = _inject_heading_anchors(body_html)
+        headings, figs, tbls = _extract_toc_entries_html(body_md)
+        resolved_toc_title = toc_title or ("MỤC LỤC" if is_tdtu else "Table of Contents")
+        toc_block = _build_toc_html(headings, figs, tbls, resolved_toc_title, is_tdtu)
+    else:
+        toc_block = ""
 
     resolved_rr = running_right if running_right is not None else _truncate_title(meta["title"], 55)
     if footer_left is None:
@@ -1745,7 +1996,32 @@ def build_html(
     )
     note_html = f"<p class='pending-note'>{_inline(meta['note'])}</p>" if meta["note"] else ""
 
-    if layout == "1col":
+    if layout == "thesis-tdtu":
+        cov_meta_lines = []
+        if meta["advisor"]:
+            cov_meta_lines.append(f"<div><strong>GIẢNG VIÊN HƯỚNG DẪN:</strong> {html.escape(meta['advisor'])}</div>")
+        if meta["students"]:
+            cov_meta_lines.append(f"<div><strong>SINH VIÊN THỰC HIỆN:</strong><br>{html.escape(meta['students']).replace('; ', '<br>')}</div>")
+        elif meta["authors"]:
+            cov_meta_lines.append(f"<div><strong>TÁC GIẢ:</strong> {html.escape(meta['authors'])}</div>")
+        header_block = f"""
+  <section class="tdtu-cover">
+    <div>
+      {f"<div class='cov-org'>{html.escape(meta['org_line'])}</div>" if meta['org_line'] else ""}
+      <div class="cov-uni">{html.escape(meta['university'] or 'TRƯỜNG ĐẠI HỌC TÔN ĐỨC THẮNG')}</div>
+      <div class="cov-fac">{html.escape(meta['faculty'] or 'KHOA KHOA HỌC ỨNG DỤNG')}</div>
+      <div class="cov-rule"></div>
+    </div>
+    <div>
+      <div class="cov-type">{html.escape(meta['report_type'] or 'BÁO CÁO / LUẬN VĂN')}</div>
+      <div class="cov-title">{html.escape(meta['title'])}</div>
+    </div>
+    <div class="cov-meta">{''.join(cov_meta_lines)}</div>
+    <div class="cov-date">{html.escape(meta['location_date'] or '')}</div>
+  </section>"""
+        abs_block = toc_block
+        body_wrap = f"<main class='tdtu-body'>\n{body_html}\n</main>"
+    elif layout == "1col":
         header_block = f"""
   <div class="title-block">
     {tag_html}
@@ -1763,6 +2039,7 @@ def build_html(
     {kw_html}
     {note_html}
   </div>"""
+        abs_block += toc_block
         body_wrap = f"<div class='body-flow'>\n{body_html}\n</div>"
     else:
         header_block = f"""
@@ -1824,7 +2101,9 @@ def main() -> None:
     parser.add_argument("--md", type=Path, required=True, help="Input Markdown manuscript path.")
     parser.add_argument("--pdf", type=Path, required=True, help="Output PDF path.")
     parser.add_argument("--html", type=Path, default=None, help="Optional output HTML path.")
-    parser.add_argument("--layout", choices=["2col", "1col"], default="2col", help="Page layout mode.")
+    parser.add_argument("--layout", choices=["2col", "1col", "thesis-tdtu"], default="2col", help="Page layout mode: 2col (journal), 1col (technical explainer), thesis-tdtu (TDTU A4 thesis/report).")
+    parser.add_argument("--toc", action="store_true", help="Include clickable Table of Contents (auto-enabled for thesis-tdtu).")
+    parser.add_argument("--toc-title", type=str, default=None, help="Custom TOC heading (e.g., 'Mục lục' or 'Table of Contents').")
     parser.add_argument("--page-size", choices=["letter", "a4"], default="letter", help="Paper size.")
     parser.add_argument(
         "--masthead-tag",
@@ -1867,17 +2146,20 @@ def main() -> None:
     )
 
     md_text = md_path.read_text(encoding="utf-8-sig")
+    resolved_page_size = "a4" if args.layout == "thesis-tdtu" else args.page_size
     html_out = build_html(
         md_text,
         md_path.parent,
         layout=args.layout,
-        page_size=args.page_size,
+        page_size=resolved_page_size,
         masthead_tag=masthead_tag,
         running_left=args.running_left,
         running_right=args.running_right,
         footer_left=args.footer_left,
         accent_color=args.accent_color,
         toc_image=args.toc_image,
+        show_toc=args.toc,
+        toc_title=args.toc_title,
     )
 
     if args.html is not None:
@@ -1885,12 +2167,12 @@ def main() -> None:
         html_path.parent.mkdir(parents=True, exist_ok=True)
         html_path.write_text(html_out, encoding="utf-8")
         print(f"Wrote {html_path} ({html_path.stat().st_size:,} bytes)")
-        _render_pdf(html_path, pdf_path, args.page_size)
+        _render_pdf(html_path, pdf_path, resolved_page_size)
     else:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_html = Path(tmpdir) / "manuscript.html"
             tmp_html.write_text(html_out, encoding="utf-8")
-            _render_pdf(tmp_html, pdf_path, args.page_size)
+            _render_pdf(tmp_html, pdf_path, resolved_page_size)
 
     print(f"Wrote {pdf_path} ({pdf_path.stat().st_size:,} bytes)")
 

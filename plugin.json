@@ -1,0 +1,12 @@
+{
+  "name": "research-paper-studio",
+  "displayName": "Research Paper Studio",
+  "version": "3.1.0",
+  "description": "Project-agnostic scientific research and manuscript studio with 5-layer universal verification gates (chemistry invariants, 100%-equation SI dimensions & table sums, live-abstract citation entailment, 8-axis cold-read adversarial review, upgraded auditor), natural S-flow 2x3 pipeline & dual-stream BFD samples, 3 layout modes (2col journal, 1col technical explainer with TOC, thesis-tdtu A4 thesis/report with anti-split tables), PDF renderer fixes, and fail-open Stop QA hook.",
+  "repository": "https://github.com/phanngothuan102005-hue/research-paper-studio-CHEM",
+  "suggestedPrompts": [
+    "Run the 3 scientific verification gates (--require-manifest, --require-full-spec, --fetch-abstracts) and audit this manuscript",
+    "Render this English-first document as a 2col journal paper, a 1col technical explainer with TOC, or a thesis-tdtu A4 report with anti-split tables",
+    "Copy the bundled dual-stream BFD or natural S-flow 2x3 pipeline sample template and generate a 300 DPI RGB diagram"
+  ]
+}

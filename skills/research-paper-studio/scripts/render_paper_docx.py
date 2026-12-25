@@ -28,7 +28,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
-from docx.shared import Inches, Pt, RGBColor
+from docx.shared import Cm, Inches, Pt, RGBColor
 
 INCH_TO_DXA = 1440
 COL_GAP_IN = 0.25  # 360 twips
@@ -411,6 +411,24 @@ def _set_table_no_borders(table) -> None:
             f'<w:tblBorders {nsdecls("w")}>'
             '<w:top w:val="none"/><w:bottom w:val="none"/><w:left w:val="none"/>'
             '<w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="none"/>'
+            "</w:tblBorders>"
+        )
+    )
+
+
+def _set_table_grid_borders(table) -> None:
+    tblPr = table._tbl.tblPr
+    for ex in tblPr.findall(qn("w:tblBorders")):
+        tblPr.remove(ex)
+    tblPr.append(
+        parse_xml(
+            f'<w:tblBorders {nsdecls("w")}>'
+            f'<w:top w:val="single" w:sz="4" w:space="0" w:color="111111"/>'
+            f'<w:bottom w:val="single" w:sz="4" w:space="0" w:color="111111"/>'
+            f'<w:left w:val="single" w:sz="4" w:space="0" w:color="111111"/>'
+            f'<w:right w:val="single" w:sz="4" w:space="0" w:color="111111"/>'
+            f'<w:insideH w:val="single" w:sz="4" w:space="0" w:color="111111"/>'
+            f'<w:insideV w:val="single" w:sz="4" w:space="0" w:color="111111"/>'
             "</w:tblBorders>"
         )
     )
@@ -1280,6 +1298,90 @@ def _is_wide_table(headers: list[str]) -> bool:
     return len(headers) >= 4 or sum(len(h) for h in headers) > 42
 
 
+def _add_tdtu_toc_block(doc: Document, ctx: BuildContext, body_md: str, toc_title: str, is_tdtu: bool) -> None:
+    headings: list[tuple[int, str]] = []
+    figs: list[str] = []
+    tbls: list[str] = []
+    in_code = False
+    for raw in body_md.splitlines():
+        s = raw.strip()
+        if s.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        hm = re.match(r"^(#{2,4})\s+(.+)$", s)
+        if hm:
+            headings.append((len(hm.group(1)) - 1, re.sub(r"[*_`]", "", hm.group(2)).strip()))
+        elif re.match(r"^\*{1,2}(?:Figure|Scheme|Hình)\s+\d+", s, re.IGNORECASE):
+            figs.append(re.sub(r"[*_`]", "", s).strip()[:140])
+        elif re.match(r"^\*{1,2}(?:Table|Bảng)\s+\d+", s, re.IGNORECASE):
+            tbls.append(re.sub(r"[*_`]", "", s).strip()[:140])
+
+    # Enable updateFields in settings.xml so Word refreshes real TOC page numbers on open
+    settings_el = doc.settings.element
+    if settings_el.find(qn("w:updateFields")) is None:
+        uf = OxmlElement("w:updateFields")
+        uf.set(qn("w:val"), "true")
+        settings_el.append(uf)
+
+    th = doc.add_paragraph()
+    th.alignment = WD_ALIGN_PARAGRAPH.CENTER if is_tdtu else WD_ALIGN_PARAGRAPH.LEFT
+    th.paragraph_format.space_before = Pt(4 if is_tdtu else 10)
+    th.paragraph_format.space_after = Pt(10 if is_tdtu else 4)
+    _add_run(
+        th, toc_title.upper() if is_tdtu else toc_title, ctx=ctx,
+        font_name="Times New Roman" if is_tdtu else "Arial",
+        font_size=14.0 if is_tdtu else 10.0,
+        color=RULE_RGB if is_tdtu else ctx.accent_rgb, bold=True, enable_zotero=False,
+    )
+
+    # Real Word TOC field with cached readable outline lines
+    toc_p = doc.add_paragraph()
+    toc_p.paragraph_format.space_after = Pt(2)
+    _add_fld_char(toc_p, "begin")
+    _add_instr_text_chunked(toc_p, ' TOC \\o "1-3" \\h \\z \\u ')
+    _add_fld_char(toc_p, "separate")
+    last_p = toc_p
+    for lvl, htxt in headings:
+        ep = doc.add_paragraph()
+        ep.paragraph_format.left_indent = Inches(0.28 * (lvl - 1))
+        ep.paragraph_format.space_before = Pt(2 if lvl == 1 else 0.5)
+        ep.paragraph_format.space_after = Pt(2)
+        ep.paragraph_format.line_spacing = 1.25 if is_tdtu else 1.15
+        _add_run(
+            ep, htxt, ctx=ctx,
+            font_name="Times New Roman" if is_tdtu else "Georgia",
+            font_size=12.0 if is_tdtu else 9.0,
+            color=INK_RGB, bold=(lvl == 1), italic=(lvl == 3), enable_zotero=False,
+        )
+        last_p = ep
+    _add_fld_char(last_p, "end")
+
+    if is_tdtu and figs:
+        doc.add_page_break()
+        fh = doc.add_paragraph()
+        fh.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        fh.paragraph_format.space_after = Pt(10)
+        _add_run(fh, "DANH MỤC HÌNH ẢNH", ctx=ctx, font_name="Times New Roman", font_size=14.0, color=RULE_RGB, bold=True, enable_zotero=False)
+        for fx in figs:
+            fp = doc.add_paragraph()
+            fp.paragraph_format.space_after = Pt(4)
+            fp.paragraph_format.line_spacing = 1.3
+            _add_run(fp, fx, ctx=ctx, font_name="Times New Roman", font_size=12.0, color=INK_RGB, enable_zotero=False)
+    if is_tdtu and tbls:
+        doc.add_page_break()
+        bh = doc.add_paragraph()
+        bh.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        bh.paragraph_format.space_after = Pt(10)
+        _add_run(bh, "DANH MỤC BẢNG", ctx=ctx, font_name="Times New Roman", font_size=14.0, color=RULE_RGB, bold=True, enable_zotero=False)
+        for tx in tbls:
+            tp = doc.add_paragraph()
+            tp.paragraph_format.space_after = Pt(4)
+            tp.paragraph_format.line_spacing = 1.3
+            _add_run(tp, tx, ctx=ctx, font_name="Times New Roman", font_size=12.0, color=INK_RGB, enable_zotero=False)
+
+
 def add_booktabs_table(
     doc: Document,
     ctx: BuildContext,
@@ -1290,24 +1392,30 @@ def add_booktabs_table(
     footnote: str,
     table_width_in: float,
 ) -> None:
+    is_tdtu = ctx.layout == "thesis-tdtu"
+    keep_together = is_tdtu and len(rows) <= 18
+    tbl_font_name = "Times New Roman" if is_tdtu else "Arial"
     if caption:
         pc = doc.add_paragraph()
-        pc.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        pc.alignment = WD_ALIGN_PARAGRAPH.CENTER if is_tdtu else WD_ALIGN_PARAGRAPH.LEFT
         pc.paragraph_format.space_before = Pt(8)
         pc.paragraph_format.space_after = Pt(3)
         pc.paragraph_format.keep_with_next = True
-        pc.paragraph_format.line_spacing = 1.12
-        add_inline(pc, caption, ctx=ctx, font_name="Arial", font_size=8.2, color=INK_RGB, linkify=False)
+        pc.paragraph_format.line_spacing = 1.15
+        add_inline(pc, caption, ctx=ctx, font_name=tbl_font_name, font_size=12.0 if is_tdtu else 8.2, color=INK_RGB, bold=is_tdtu, italic=is_tdtu, linkify=False)
 
     ncols = len(headers)
     tbl = doc.add_table(rows=1 + len(rows), cols=ncols)
     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-    _set_table_booktabs_borders(tbl)
+    if is_tdtu:
+        _set_table_grid_borders(tbl)
+    else:
+        _set_table_booktabs_borders(tbl)
     col_widths = _compute_col_widths(headers, rows, table_width_in)
     _set_table_fixed_widths_in(tbl, col_widths)
 
-    tbl_font_pt = 5.75 if ncols >= 12 else (6.4 if ncols >= 10 else (7.1 if ncols >= 7 else 7.8))
-    pad_lr = 1.6 if ncols >= 12 else 2.8
+    tbl_font_pt = (11.5 if ncols <= 6 else 10.0) if is_tdtu else (5.75 if ncols >= 12 else (6.4 if ncols >= 10 else (7.1 if ncols >= 7 else 7.8)))
+    pad_lr = 4.0 if is_tdtu else (1.6 if ncols >= 12 else 2.8)
 
     hdr_row = tbl.rows[0]
     trPr = hdr_row._tr.get_or_add_trPr()
@@ -1315,16 +1423,19 @@ def add_booktabs_table(
     trPr.append(OxmlElement("w:cantSplit"))
     for idx, h in enumerate(headers):
         cell = hdr_row.cells[idx]
-        _set_cell_borders(cell, top=("12", RULE_HEX), bottom=("6", RULE_HEX))
-        _set_cell_margins(cell, top_pt=3.0, bottom_pt=3.0, left_pt=pad_lr, right_pt=pad_lr)
-        cell.vertical_alignment = WD_ALIGN_VERTICAL.BOTTOM
+        if not is_tdtu:
+            _set_cell_borders(cell, top=("12", RULE_HEX), bottom=("6", RULE_HEX))
+        _set_cell_margins(cell, top_pt=3.5 if is_tdtu else 3.0, bottom_pt=3.5 if is_tdtu else 3.0, left_pt=pad_lr, right_pt=pad_lr)
+        cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER if is_tdtu else WD_ALIGN_VERTICAL.BOTTOM
         p = cell.paragraphs[0]
         p.paragraph_format.space_before = Pt(0)
         p.paragraph_format.space_after = Pt(0)
-        p.paragraph_format.line_spacing = 1.08
-        al = aligns[idx] if idx < len(aligns) else "left"
+        p.paragraph_format.line_spacing = 1.15 if is_tdtu else 1.08
+        if keep_together:
+            p.paragraph_format.keep_with_next = True
+        al = aligns[idx] if idx < len(aligns) else ("center" if is_tdtu else "left")
         p.alignment = {"center": WD_ALIGN_PARAGRAPH.CENTER, "right": WD_ALIGN_PARAGRAPH.RIGHT}.get(al, WD_ALIGN_PARAGRAPH.LEFT)
-        add_inline(p, h, ctx=ctx, font_name="Arial", font_size=tbl_font_pt, color=RULE_RGB, bold=True, linkify=False)
+        add_inline(p, h, ctx=ctx, font_name=tbl_font_name, font_size=tbl_font_pt, color=RULE_RGB, bold=True, linkify=False)
 
     for r_idx, r in enumerate(rows):
         row = tbl.rows[1 + r_idx]
@@ -1333,21 +1444,24 @@ def add_booktabs_table(
         for c_idx in range(ncols):
             val = r[c_idx] if c_idx < len(r) else ""
             cell = row.cells[c_idx]
-            if is_last:
-                _set_cell_borders(cell, bottom=("12", RULE_HEX))
-            else:
-                _set_cell_borders(cell)
-            if r_idx % 2 == 1:
-                _set_cell_shading(cell, ALT_ROW_HEX)
-            _set_cell_margins(cell, top_pt=2.5, bottom_pt=2.5, left_pt=pad_lr, right_pt=pad_lr)
-            cell.vertical_alignment = WD_ALIGN_VERTICAL.TOP
+            if not is_tdtu:
+                if is_last:
+                    _set_cell_borders(cell, bottom=("12", RULE_HEX))
+                else:
+                    _set_cell_borders(cell)
+                if r_idx % 2 == 1:
+                    _set_cell_shading(cell, ALT_ROW_HEX)
+            _set_cell_margins(cell, top_pt=3.2 if is_tdtu else 2.5, bottom_pt=3.2 if is_tdtu else 2.5, left_pt=pad_lr, right_pt=pad_lr)
+            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER if is_tdtu else WD_ALIGN_VERTICAL.TOP
             p = cell.paragraphs[0]
             p.paragraph_format.space_before = Pt(0)
             p.paragraph_format.space_after = Pt(0)
-            p.paragraph_format.line_spacing = 1.08
+            p.paragraph_format.line_spacing = 1.15 if is_tdtu else 1.08
+            if keep_together and not is_last:
+                p.paragraph_format.keep_with_next = True
             al = aligns[c_idx] if c_idx < len(aligns) else "left"
             p.alignment = {"center": WD_ALIGN_PARAGRAPH.CENTER, "right": WD_ALIGN_PARAGRAPH.RIGHT}.get(al, WD_ALIGN_PARAGRAPH.LEFT)
-            add_inline(p, val, ctx=ctx, font_name="Arial", font_size=tbl_font_pt, color=INK_RGB, linkify=False)
+            add_inline(p, val, ctx=ctx, font_name=tbl_font_name, font_size=tbl_font_pt, color=INK_RGB, linkify=False)
 
     if footnote:
         pf = doc.add_paragraph()
@@ -1465,8 +1579,21 @@ def _setup_document(
 
 
 def _parse_frontmatter(md_text: str) -> tuple[dict[str, str], str]:
+    meta = {
+        "title": "", "authors": "", "affiliation": "", "email": "", "abstract": "", "keywords": "", "note": "",
+        "org_line": "", "university": "", "faculty": "", "report_type": "", "advisor": "", "students": "", "location_date": "",
+    }
+    if md_text.startswith("---"):
+        ym = re.match(r"^---\s*\n([\s\S]*?)\n---\s*\n", md_text)
+        if ym:
+            for ln in ym.group(1).splitlines():
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    kk = k.strip().lower()
+                    if kk in meta:
+                        meta[kk] = v.strip().strip('"').strip("'")
+            md_text = md_text[ym.end():]
     lines = md_text.splitlines()
-    meta = {"title": "", "authors": "", "affiliation": "", "email": "", "abstract": "", "keywords": "", "note": ""}
     i = 0
     while i < len(lines) and not lines[i].strip():
         i += 1
@@ -1476,7 +1603,7 @@ def _parse_frontmatter(md_text: str) -> tuple[dict[str, str], str]:
     hdr_lines: list[str] = []
     while i < len(lines):
         s = lines[i].strip()
-        if s.lower().startswith("## abstract") or s == "---":
+        if s.startswith("## ") or s == "---":
             break
         if s:
             hdr_lines.append(s)
@@ -1533,6 +1660,8 @@ def build_docx(
     running_right: str | None,
     footer_left: str | None,
     toc_image: Path | None,
+    show_toc: bool = False,
+    toc_title: str | None = None,
 ) -> None:
     meta, body_md = _parse_frontmatter(md_text)
     resolved_rr = running_right if running_right is not None else _truncate_title(meta["title"], 55)
@@ -1541,10 +1670,111 @@ def build_docx(
     else:
         resolved_fl = footer_left
 
-    doc = _setup_document(ctx, running_left=running_left, running_right=resolved_rr, footer_left=resolved_fl)
+    is_tdtu = ctx.layout == "thesis-tdtu"
+    if is_tdtu:
+        from docx.enum.section import WD_SECTION
+        doc = Document()
+        # Section 0: Cover page with exact TDTU double border (no page number)
+        s0 = doc.sections[0]
+        s0.page_width = Cm(21.0)
+        s0.page_height = Cm(29.7)
+        s0.top_margin = Cm(2.5)
+        s0.bottom_margin = Cm(2.5)
+        s0.left_margin = Cm(3.0)
+        s0.right_margin = Cm(2.0)
+        s0.header_distance = Cm(1.25)
+        s0.footer_distance = Cm(1.25)
+        s0._sectPr.append(parse_xml(
+            f'<w:pgBorders {nsdecls("w")} w:offsetFrom="page">'
+            '<w:top w:val="double" w:sz="6" w:space="24" w:color="111111"/>'
+            '<w:left w:val="double" w:sz="6" w:space="24" w:color="111111"/>'
+            '<w:bottom w:val="double" w:sz="6" w:space="24" w:color="111111"/>'
+            '<w:right w:val="double" w:sz="6" w:space="24" w:color="111111"/>'
+            '</w:pgBorders>'
+        ))
+        normal = doc.styles["Normal"]
+        normal.font.name = "Times New Roman"
+        normal.font.size = Pt(13)
+        normal.font.color.rgb = INK_RGB
 
-    # Title / Masthead block (full width, 1-column)
-    if masthead_tag:
+        for txt, sz, bld, sp_after in [
+            (meta["org_line"], 12.0, False, 4),
+            (meta["university"] or "TRƯỜNG ĐẠI HỌC TÔN ĐỨC THẮNG", 13.0, True, 4),
+            (meta["faculty"] or "KHOA KHOA HỌC ỨNG DỤNG", 13.0, True, 6),
+        ]:
+            if txt:
+                cp = doc.add_paragraph()
+                cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                cp.paragraph_format.space_after = Pt(sp_after)
+                _add_run(cp, txt, ctx=ctx, font_name="Times New Roman", font_size=sz, color=RULE_RGB, bold=bld, enable_zotero=False)
+
+        rp_rule = doc.add_paragraph()
+        rp_rule.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        rp_rule.paragraph_format.space_after = Pt(64)
+        _add_run(rp_rule, "------------------------------------------", ctx=ctx, font_name="Times New Roman", font_size=12.0, color=RULE_RGB, enable_zotero=False)
+
+        cpt = doc.add_paragraph()
+        cpt.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        cpt.paragraph_format.space_after = Pt(20)
+        _add_run(cpt, (meta["report_type"] or "BÁO CÁO / LUẬN VĂN").upper(), ctx=ctx, font_name="Times New Roman", font_size=14.0, color=RULE_RGB, bold=True, enable_zotero=False)
+
+        ct = doc.add_paragraph()
+        ct.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        ct.paragraph_format.space_after = Pt(72)
+        ct.paragraph_format.line_spacing = 1.4
+        _add_run(ct, meta["title"].upper(), ctx=ctx, font_name="Times New Roman", font_size=16.0, color=RULE_RGB, bold=True, enable_zotero=False)
+
+        if meta["advisor"]:
+            ap = doc.add_paragraph()
+            ap.paragraph_format.left_indent = Cm(1.5)
+            ap.paragraph_format.space_after = Pt(8)
+            _add_run(ap, "GIẢNG VIÊN HƯỚNG DẪN: ", ctx=ctx, font_name="Times New Roman", font_size=13.0, color=RULE_RGB, bold=True, enable_zotero=False)
+            _add_run(ap, meta["advisor"], ctx=ctx, font_name="Times New Roman", font_size=13.0, color=RULE_RGB, enable_zotero=False)
+        if meta["students"] or meta["authors"]:
+            sp_h = doc.add_paragraph()
+            sp_h.paragraph_format.left_indent = Cm(1.5)
+            sp_h.paragraph_format.space_after = Pt(4)
+            _add_run(sp_h, "SINH VIÊN THỰC HIỆN:", ctx=ctx, font_name="Times New Roman", font_size=13.0, color=RULE_RGB, bold=True, enable_zotero=False)
+            for st_ln in (meta["students"] or meta["authors"]).split(";"):
+                st_ln = st_ln.strip()
+                if st_ln:
+                    slp = doc.add_paragraph()
+                    slp.paragraph_format.left_indent = Cm(1.8)
+                    slp.paragraph_format.space_after = Pt(4)
+                    _add_run(slp, st_ln, ctx=ctx, font_name="Times New Roman", font_size=13.0, color=RULE_RGB, enable_zotero=False)
+        if meta["location_date"]:
+            dp = doc.add_paragraph()
+            dp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            dp.paragraph_format.space_before = Pt(80)
+            _add_run(dp, meta["location_date"], ctx=ctx, font_name="Times New Roman", font_size=13.0, color=RULE_RGB, bold=True, enable_zotero=False)
+
+        # Section 1: Front-matter (lowerRoman centered footer)
+        s1 = doc.add_section(WD_SECTION.NEW_PAGE)
+        s1.page_width = Cm(21.0); s1.page_height = Cm(29.7)
+        s1.top_margin = Cm(2.5); s1.bottom_margin = Cm(2.5); s1.left_margin = Cm(3.0); s1.right_margin = Cm(2.0)
+        s1.header_distance = Cm(1.25); s1.footer_distance = Cm(1.25)
+        s1.footer.is_linked_to_previous = False
+        s1._sectPr.append(parse_xml(f'<w:pgNumType {nsdecls("w")} w:fmt="lowerRoman" w:start="1"/>'))
+        fp1 = s1.footer.paragraphs[0]
+        fp1.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _add_field(fp1, "PAGE", font_size=11.0, color=RULE_RGB)
+        _add_tdtu_toc_block(doc, ctx, body_md, toc_title or "MỤC LỤC", True)
+
+        # Section 2: Main body chapters (Arabic centered footer starting at 1)
+        s2 = doc.add_section(WD_SECTION.NEW_PAGE)
+        s2.page_width = Cm(21.0); s2.page_height = Cm(29.7)
+        s2.top_margin = Cm(2.5); s2.bottom_margin = Cm(2.5); s2.left_margin = Cm(3.0); s2.right_margin = Cm(2.0)
+        s2.header_distance = Cm(1.25); s2.footer_distance = Cm(1.25)
+        s2.footer.is_linked_to_previous = False
+        s2._sectPr.append(parse_xml(f'<w:pgNumType {nsdecls("w")} w:start="1"/>'))
+        fp2 = s2.footer.paragraphs[0]
+        fp2.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _add_field(fp2, "PAGE", font_size=11.0, color=RULE_RGB)
+    else:
+        doc = _setup_document(ctx, running_left=running_left, running_right=resolved_rr, footer_left=resolved_fl)
+
+    # Title / Masthead block (full width, 1-column) — skipped for thesis-tdtu (already has cover)
+    if not is_tdtu and masthead_tag:
         ptag = doc.add_paragraph()
         ptag.alignment = WD_ALIGN_PARAGRAPH.LEFT if ctx.layout == "2col" else WD_ALIGN_PARAGRAPH.CENTER
         ptag.paragraph_format.space_before = Pt(0)
@@ -1555,72 +1785,76 @@ def build_docx(
             color=ctx.accent_rgb, bold=True, enable_zotero=False,
         )
 
-    pt = doc.add_paragraph()
-    pt.alignment = WD_ALIGN_PARAGRAPH.LEFT if ctx.layout == "2col" else WD_ALIGN_PARAGRAPH.CENTER
-    pt.paragraph_format.space_before = Pt(0)
-    pt.paragraph_format.space_after = Pt(5)
-    pt.paragraph_format.line_spacing = 1.15
-    if not masthead_tag and ctx.layout == "1col":
-        _set_paragraph_border(pt, top=("10", ctx.accent_hex), space="6")
-    add_inline(
-        pt, meta["title"], ctx=ctx,
-        font_name="Arial" if ctx.layout == "2col" else "Georgia",
-        font_size=15.5 if ctx.layout == "2col" else 16.0,
-        color=RULE_RGB, bold=True, linkify=False, enable_zotero=False,
-    )
-
-    if meta["authors"]:
-        pa = doc.add_paragraph()
-        pa.alignment = WD_ALIGN_PARAGRAPH.LEFT if ctx.layout == "2col" else WD_ALIGN_PARAGRAPH.CENTER
-        pa.paragraph_format.space_before = Pt(0)
-        pa.paragraph_format.space_after = Pt(2)
+    if not is_tdtu:
+        pt = doc.add_paragraph()
+        pt.alignment = WD_ALIGN_PARAGRAPH.LEFT if ctx.layout == "2col" else WD_ALIGN_PARAGRAPH.CENTER
+        pt.paragraph_format.space_before = Pt(0)
+        pt.paragraph_format.space_after = Pt(5)
+        pt.paragraph_format.line_spacing = 1.15
+        if not masthead_tag and ctx.layout == "1col":
+            _set_paragraph_border(pt, top=("10", ctx.accent_hex), space="6")
         add_inline(
-            pa, meta["authors"], ctx=ctx,
+            pt, meta["title"], ctx=ctx,
             font_name="Arial" if ctx.layout == "2col" else "Georgia",
-            font_size=9.5 if ctx.layout == "2col" else 10.0,
-            color=INK_RGB, bold=True, linkify=False, enable_zotero=False,
+            font_size=15.5 if ctx.layout == "2col" else 16.0,
+            color=RULE_RGB, bold=True, linkify=False, enable_zotero=False,
         )
 
-    for key in ("affiliation", "email"):
-        if meta[key]:
-            paf = doc.add_paragraph()
-            paf.alignment = WD_ALIGN_PARAGRAPH.LEFT if ctx.layout == "2col" else WD_ALIGN_PARAGRAPH.CENTER
-            paf.paragraph_format.space_before = Pt(0)
-            paf.paragraph_format.space_after = Pt(1.5)
-            add_inline(paf, meta[key], ctx=ctx, font_name="Georgia", font_size=8.4, color=MUTED_RGB, italic=True, linkify=False, enable_zotero=False)
+        if meta["authors"]:
+            pa = doc.add_paragraph()
+            pa.alignment = WD_ALIGN_PARAGRAPH.LEFT if ctx.layout == "2col" else WD_ALIGN_PARAGRAPH.CENTER
+            pa.paragraph_format.space_before = Pt(0)
+            pa.paragraph_format.space_after = Pt(2)
+            add_inline(
+                pa, meta["authors"], ctx=ctx,
+                font_name="Arial" if ctx.layout == "2col" else "Georgia",
+                font_size=9.5 if ctx.layout == "2col" else 10.0,
+                color=INK_RGB, bold=True, linkify=False, enable_zotero=False,
+            )
 
-    # Abstract band (full width)
-    if meta["abstract"] or meta["keywords"] or meta["note"]:
-        atbl = doc.add_table(rows=1, cols=1)
-        atbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-        _set_table_fixed_widths_in(atbl, [ctx.printable_width_in])
-        _set_table_no_borders(atbl)
-        ac = atbl.rows[0].cells[0]
-        _set_cell_borders(ac, top=("8", ctx.accent_hex), bottom=("8", ctx.accent_hex))
-        _set_cell_shading(ac, ALT_ROW_HEX)
-        _set_cell_margins(ac, top_pt=6.0, bottom_pt=6.0, left_pt=9.0, right_pt=9.0)
-        ap = ac.paragraphs[0]
-        ap.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-        ap.paragraph_format.space_before = Pt(0)
-        ap.paragraph_format.space_after = Pt(3 if meta["keywords"] else 0)
-        ap.paragraph_format.line_spacing = 1.16
-        _add_run(ap, "ABSTRACT: ", ctx=ctx, font_name="Arial", font_size=8.2, color=ctx.accent_rgb, bold=True, enable_zotero=False)
-        add_inline(ap, meta["abstract"], ctx=ctx, font_name="Georgia", font_size=8.8, color=INK_RGB, linkify=False)
-        if meta["keywords"]:
-            kp = ac.add_paragraph()
-            kp.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            kp.paragraph_format.space_before = Pt(2)
-            kp.paragraph_format.space_after = Pt(0)
-            _set_paragraph_border(kp, top=("4", LIGHT_RULE_HEX), space="2")
-            _add_run(kp, "KEYWORDS: ", ctx=ctx, font_name="Arial", font_size=7.8, color=ctx.accent_rgb, bold=True, enable_zotero=False)
-            add_inline(kp, meta["keywords"], ctx=ctx, font_name="Arial", font_size=7.8, color=MUTED_RGB, linkify=False)
-        if meta["note"]:
-            np = ac.add_paragraph()
-            np.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-            np.paragraph_format.space_before = Pt(3)
-            np.paragraph_format.space_after = Pt(0)
-            np.paragraph_format.line_spacing = 1.12
-            add_inline(np, meta["note"], ctx=ctx, font_name="Georgia", font_size=7.8, color=MUTED_RGB, italic=True, linkify=False)
+        for key in ("affiliation", "email"):
+            if meta[key]:
+                paf = doc.add_paragraph()
+                paf.alignment = WD_ALIGN_PARAGRAPH.LEFT if ctx.layout == "2col" else WD_ALIGN_PARAGRAPH.CENTER
+                paf.paragraph_format.space_before = Pt(0)
+                paf.paragraph_format.space_after = Pt(1.5)
+                add_inline(paf, meta[key], ctx=ctx, font_name="Georgia", font_size=8.4, color=MUTED_RGB, italic=True, linkify=False, enable_zotero=False)
+
+        # Abstract band (full width)
+        if meta["abstract"] or meta["keywords"] or meta["note"]:
+            atbl = doc.add_table(rows=1, cols=1)
+            atbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+            _set_table_fixed_widths_in(atbl, [ctx.printable_width_in])
+            _set_table_no_borders(atbl)
+            ac = atbl.rows[0].cells[0]
+            _set_cell_borders(ac, top=("8", ctx.accent_hex), bottom=("8", ctx.accent_hex))
+            _set_cell_shading(ac, ALT_ROW_HEX)
+            _set_cell_margins(ac, top_pt=6.0, bottom_pt=6.0, left_pt=9.0, right_pt=9.0)
+            ap = ac.paragraphs[0]
+            ap.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+            ap.paragraph_format.space_before = Pt(0)
+            ap.paragraph_format.space_after = Pt(3 if meta["keywords"] else 0)
+            ap.paragraph_format.line_spacing = 1.16
+            _add_run(ap, "ABSTRACT: ", ctx=ctx, font_name="Arial", font_size=8.2, color=ctx.accent_rgb, bold=True, enable_zotero=False)
+            add_inline(ap, meta["abstract"], ctx=ctx, font_name="Georgia", font_size=8.8, color=INK_RGB, linkify=False)
+            if meta["keywords"]:
+                kp = ac.add_paragraph()
+                kp.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                kp.paragraph_format.space_before = Pt(2)
+                kp.paragraph_format.space_after = Pt(0)
+                _set_paragraph_border(kp, top=("4", LIGHT_RULE_HEX), space="2")
+                _add_run(kp, "KEYWORDS: ", ctx=ctx, font_name="Arial", font_size=7.8, color=ctx.accent_rgb, bold=True, enable_zotero=False)
+                add_inline(kp, meta["keywords"], ctx=ctx, font_name="Arial", font_size=7.8, color=MUTED_RGB, linkify=False)
+            if meta["note"]:
+                np = ac.add_paragraph()
+                np.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+                np.paragraph_format.space_before = Pt(3)
+                np.paragraph_format.space_after = Pt(0)
+                np.paragraph_format.line_spacing = 1.12
+                add_inline(np, meta["note"], ctx=ctx, font_name="Georgia", font_size=7.8, color=MUTED_RGB, italic=True, linkify=False)
+
+        if show_toc and ctx.layout == "1col":
+            _add_tdtu_toc_block(doc, ctx, body_md, toc_title or "Table of Contents", False)
 
     # Switch to 2-column continuous section after Abstract when --layout 2col
     in_two_col = False
@@ -1629,9 +1863,11 @@ def build_docx(
         in_two_col = True
 
     active_width = ctx.col_width_in if in_two_col else ctx.printable_width_in
-    body_font_pt = 8.65 if ctx.layout == "2col" else 9.6
-    h2_font_pt = 9.2 if ctx.layout == "2col" else 11.2
-    h3_font_pt = 8.4 if ctx.layout == "2col" else 9.8
+    body_font_pt = 13.0 if is_tdtu else (8.65 if ctx.layout == "2col" else 9.6)
+    h2_font_pt = 14.0 if is_tdtu else (9.2 if ctx.layout == "2col" else 11.2)
+    h3_font_pt = 13.0 if is_tdtu else (8.4 if ctx.layout == "2col" else 9.8)
+    body_font_name = "Times New Roman" if is_tdtu else "Georgia"
+    head_font_name = "Times New Roman" if is_tdtu else ("Arial" if ctx.layout == "2col" else "Georgia")
 
     ref_split = re.split(r"(?m)^##\s+(?:\d+\.\s*)?REFERENCES?\s*$", body_md, flags=re.I)
     main_md = ref_split[0]
@@ -1640,6 +1876,7 @@ def build_docx(
     lines = main_md.splitlines()
     i = 0
     first_para = True
+    seen_h2 = False
 
     while i < len(lines):
         s = lines[i].strip()
@@ -1672,27 +1909,33 @@ def build_docx(
         # Headings
         if s.startswith("## "):
             p = doc.add_paragraph()
-            p.paragraph_format.space_before = Pt(11)
-            p.paragraph_format.space_after = Pt(4)
+            p.paragraph_format.space_before = Pt(0 if is_tdtu else 11)
+            p.paragraph_format.space_after = Pt(12 if is_tdtu else 4)
             p.paragraph_format.keep_with_next = True
-            _set_paragraph_border(p, bottom=("6", ctx.accent_hex), space="2")
-            heading_txt = s[3:].strip().upper() if ctx.layout == "2col" else s[3:].strip()
+            if is_tdtu:
+                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                if seen_h2:
+                    p.paragraph_format.page_break_before = True
+                seen_h2 = True
+            else:
+                _set_paragraph_border(p, bottom=("6", ctx.accent_hex), space="2")
+            heading_txt = s[3:].strip().upper() if (ctx.layout == "2col" or is_tdtu) else s[3:].strip()
             add_inline(
                 p, heading_txt, ctx=ctx,
-                font_name="Arial" if ctx.layout == "2col" else "Georgia",
-                font_size=h2_font_pt, color=ctx.accent_rgb, bold=True, linkify=False, enable_zotero=False,
+                font_name=head_font_name,
+                font_size=h2_font_pt, color=RULE_RGB if is_tdtu else ctx.accent_rgb, bold=True, linkify=False, enable_zotero=False,
             )
             first_para = True
             i += 1
             continue
         if s.startswith("### "):
             p = doc.add_paragraph()
-            p.paragraph_format.space_before = Pt(8)
-            p.paragraph_format.space_after = Pt(2.5)
+            p.paragraph_format.space_before = Pt(10 if is_tdtu else 8)
+            p.paragraph_format.space_after = Pt(3 if is_tdtu else 2.5)
             p.paragraph_format.keep_with_next = True
             add_inline(
                 p, s[4:].strip(), ctx=ctx,
-                font_name="Arial" if ctx.layout == "2col" else "Georgia",
+                font_name=head_font_name,
                 font_size=h3_font_pt, color=RULE_RGB, bold=True, linkify=False, enable_zotero=False,
             )
             first_para = True
@@ -1700,11 +1943,11 @@ def build_docx(
             continue
         if s.startswith("#### "):
             p = doc.add_paragraph()
-            p.paragraph_format.space_before = Pt(6)
+            p.paragraph_format.space_before = Pt(8 if is_tdtu else 6)
             p.paragraph_format.space_after = Pt(2)
             p.paragraph_format.keep_with_next = True
             add_inline(
-                p, s[5:].strip(), ctx=ctx, font_name="Georgia", font_size=body_font_pt + 0.3,
+                p, s[5:].strip(), ctx=ctx, font_name=body_font_name, font_size=body_font_pt if is_tdtu else body_font_pt + 0.3,
                 color=RULE_RGB, bold=True, italic=True, linkify=False, enable_zotero=False,
             )
             first_para = True
@@ -1753,7 +1996,7 @@ def build_docx(
             j = i + 1
             while j < len(lines) and not lines[j].strip():
                 j += 1
-            if j < len(lines) and re.match(r"^\*{1,2}(?:Figure|Scheme)\s+\d+", lines[j].strip()):
+            if j < len(lines) and re.match(r"^\*{1,2}(?:Figure|Scheme|Hình)\s+\d+", lines[j].strip()):
                 cap = lines[j].strip()
                 if cap.startswith("*") and cap.endswith("*") and not cap.startswith("**"):
                     cap = cap[1:-1]
@@ -1772,7 +2015,7 @@ def build_docx(
 
         # Table title above table
         pending_cap = ""
-        if re.match(r"^\*\*Table\s+\d+\.?\*\*", s):
+        if re.match(r"^\*\*(?:Table|Bảng)\s+\d+", s):
             pending_cap = s
             k = i + 1
             while k < len(lines) and not lines[k].strip():
@@ -1823,20 +2066,22 @@ def build_docx(
 
         # Regular paragraph / where clause
         p = doc.add_paragraph()
-        if re.match(r"^\*?where\*?\s+", s, flags=re.I):
+        if re.match(r"^\*?(?:where|trong đó)\*?\s*[: ]", s, flags=re.I):
             p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
             p.paragraph_format.space_before = Pt(1)
             p.paragraph_format.space_after = Pt(5)
-            p.paragraph_format.line_spacing = 1.15
-            add_inline(p, s, ctx=ctx, font_name="Georgia", font_size=max(body_font_pt - 0.4, 8.0), color=INK_RGB, linkify=False)
+            p.paragraph_format.line_spacing = 1.35 if is_tdtu else 1.15
+            add_inline(p, s, ctx=ctx, font_name=body_font_name, font_size=12.5 if is_tdtu else max(body_font_pt - 0.4, 8.0), color=INK_RGB, linkify=False)
         else:
             p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
             p.paragraph_format.space_before = Pt(0)
-            p.paragraph_format.space_after = Pt(4 if ctx.layout == "2col" else 5)
-            p.paragraph_format.line_spacing = 1.15 if ctx.layout == "2col" else 1.28
-            if not first_para:
+            p.paragraph_format.space_after = Pt(6 if is_tdtu else (4 if ctx.layout == "2col" else 5))
+            p.paragraph_format.line_spacing = 1.5 if is_tdtu else (1.15 if ctx.layout == "2col" else 1.28)
+            if is_tdtu:
+                p.paragraph_format.first_line_indent = Cm(1.27)
+            elif not first_para:
                 p.paragraph_format.first_line_indent = Inches(0.16 if ctx.layout == "2col" else 0.22)
-            add_inline(p, s, ctx=ctx, font_name="Georgia", font_size=body_font_pt, color=INK_RGB, linkify=True)
+            add_inline(p, s, ctx=ctx, font_name=body_font_name, font_size=body_font_pt, color=INK_RGB, linkify=True)
         first_para = False
         i += 1
 
@@ -1931,7 +2176,9 @@ def main() -> None:
     )
     parser.add_argument("--md", type=Path, required=True, help="Input Markdown manuscript path.")
     parser.add_argument("--docx", type=Path, required=True, help="Output DOCX path.")
-    parser.add_argument("--layout", choices=["1col", "2col"], default="1col", help="Page layout mode.")
+    parser.add_argument("--layout", choices=["1col", "2col", "thesis-tdtu"], default="1col", help="Page layout mode: 1col (technical explainer), 2col (journal), thesis-tdtu (TDTU A4 thesis/report).")
+    parser.add_argument("--toc", action="store_true", help="Include Word Table of Contents field (auto-enabled for thesis-tdtu).")
+    parser.add_argument("--toc-title", type=str, default=None, help="Custom TOC heading (e.g., 'Mục lục' or 'Table of Contents').")
     parser.add_argument("--page-size", choices=["letter", "a4"], default="letter", help="Paper size.")
     parser.add_argument("--csl-json", type=Path, default=None, help="Optional CSL-JSON library for live Zotero fields.")
     parser.add_argument(
@@ -1984,14 +2231,14 @@ def main() -> None:
         raise FileNotFoundError(f"Markdown file not found: {md_path}")
     docx_path = args.docx.resolve()
 
-    if args.page_size == "a4":
+    if args.page_size == "a4" or args.layout == "thesis-tdtu":
         page_w, page_h = 8.2677, 11.6929
     else:
         page_w, page_h = 8.5, 11.0
 
-    margin_lr = 0.58 if args.layout == "2col" else 0.75
-    margin_top = 0.62 if args.layout == "2col" else 0.70
-    margin_bottom = 0.60 if args.layout == "2col" else 0.68
+    margin_lr = 0.984 if args.layout == "thesis-tdtu" else (0.58 if args.layout == "2col" else 0.75)
+    margin_top = 0.984 if args.layout == "thesis-tdtu" else (0.62 if args.layout == "2col" else 0.70)
+    margin_bottom = 0.984 if args.layout == "thesis-tdtu" else (0.60 if args.layout == "2col" else 0.68)
     printable_w = page_w - 2 * margin_lr
     col_w = (printable_w - COL_GAP_IN) / 2.0
 
@@ -2033,6 +2280,8 @@ def main() -> None:
         running_right=args.running_right,
         footer_left=args.footer_left,
         toc_image=args.toc_image,
+        show_toc=args.toc,
+        toc_title=args.toc_title,
     )
 
 
